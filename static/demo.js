@@ -2,7 +2,8 @@
 /* Horus Hub demo: a stand-in for the hub's server, so the same page runs with nothing behind it.
 
    It answers the page's /api/ requests and its chat sockets from canned data kept in this browser
-   (localStorage). Nothing here reaches Claude Code, a printer, the bench, a calendar or a sheet.
+   (localStorage). Nothing here reaches Claude Code, a printer, the bench, a calendar, a mailbox,
+   Slack or a sheet; the people, mail and meetings are made up.
    Load it before app.js; app.js itself is the real hub's, unchanged. */
 (() => {
   const MODES = { default: "Ask first", acceptEdits: "Accept edits", auto: "Auto", plan: "Plan only" };
@@ -10,6 +11,7 @@
   const MODEL = "claude-opus-5-5";
   const KEY = "horus-hub-demo:v1";
   const STOPPED = Symbol("stopped");
+  const VIDEO = new URLSearchParams(location.search).has("video");   // demo/record.py: no "this is the demo" notes on screen
 
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   const nowS = () => Date.now() / 1000;
@@ -45,15 +47,15 @@
 
   function save() {
     try {
-      localStorage.setItem(KEY, JSON.stringify({ v: 1, day: state.day, office: state.office, printers: state.printers,
-        chats: [...chats.values()].map((c) => c.data()) }));
+      localStorage.setItem(KEY, JSON.stringify({ v: 2, day: state.day, office: state.office, printers: state.printers,
+        todos: state.todos, inbox: state.inbox, cal: state.cal, chats: [...chats.values()].map((c) => c.data()) }));
     } catch { /* private window or full storage: the demo still works until the page reloads */ }
   }
 
   function load() {
     let s = null;
     try { s = JSON.parse(localStorage.getItem(KEY)); } catch { /* start fresh */ }
-    if (!s || s.v !== 1 || s.day !== dayKey()) s = seed();     // a fresh demo every day, so the times make sense
+    if (!s || s.v !== 2 || s.day !== dayKey()) s = seed();     // a fresh demo every day, so the times make sense
     state = s;
     chats = new Map(s.chats.map((d) => [d.id, new Chat(d)]));
   }
@@ -63,8 +65,9 @@
     const now = new Date();
     const inAt = round5(now.getTime() - (3 * 60 + 10) * 60000);
     const x2dStop = round5(now.getTime() - 38 * 60000);
-    const s = { v: 1, day: dayKey(), office: { in: hm(inAt), out: null },
-      printers: { x2dStop: x2dStop.getTime() / 1000, h2cDone: now.getTime() / 1000 + 42 * 60 }, chats: [] };
+    const s = { v: 2, day: dayKey(), office: { in: hm(inAt), out: null },
+      printers: { x2dStop: x2dStop.getTime() / 1000, h2cDone: now.getTime() / 1000 + 42 * 60 }, chats: [],
+      todos: seedTodos(), inbox: seedInbox(), cal: seedCalendar() };
 
     const build = (t0) => {
       const events = [];
@@ -122,6 +125,110 @@
       mode: "auto", model: MODEL, events: c.events, always: [] });
     return s;
   }
+
+  /* ---------------- the to-do list, the inbox and the calendar: made up, timed around the first visit of the day */
+  function todoItem(text, target = null, count = 0, done = false, agoMin = 60) {
+    return { id: uid().slice(0, 10), text, done, target, count: target ? count : 0, created: nowS() - agoMin * 60,
+      done_at: done ? nowS() - 25 * 60 : null };
+  }
+  function seedTodos() {
+    return [todoItem("Print 6 camera mounts", 6, 2, false, 300), todoItem("Order more M3 standoffs", null, 0, false, 200),
+      todoItem("Re-flash the sync board firmware", null, 0, false, 120), todoItem("Label the new cable bins", null, 0, true, 400)];
+  }
+  // the to-do list's rules, as the hub's todos.py has them
+  function todoAdd(text, target) {
+    text = String(text || "").trim().slice(0, 500);
+    if (!text) return null;
+    let t = Math.max(1, Math.min(9999, parseInt(target, 10) || 1));
+    const item = todoItem(text, t > 1 ? t : null, 0, false, 0);
+    state.todos.push(item);
+    save();
+    return item;
+  }
+  function todoUpdate(id, ch) {
+    const item = state.todos.find((t) => t.id === id);
+    if (!item) return null;
+    if ("text" in ch && String(ch.text || "").trim()) item.text = String(ch.text).trim().slice(0, 500);
+    if ("count" in ch && item.target) {
+      const n = parseInt(ch.count, 10);
+      if (!Number.isNaN(n)) {
+        item.count = Math.max(0, Math.min(item.target, n));
+        if (!("done" in ch)) ch = { ...ch, done: item.count >= item.target };
+      }
+    }
+    if ("done" in ch && !!ch.done !== item.done) { item.done = !!ch.done; item.done_at = item.done ? nowS() : null; }
+    save();
+    return item;
+  }
+
+  const minsAgo = (m) => nowS() - m * 60;
+  function seedInbox() {
+    const iso = (ts) => new Date(ts * 1000).toISOString();
+    const msg = (from, where, text, ago) => { const ts = minsAgo(ago).toFixed(6); return { id: ts, from, where, text, ts, url: "#demo" }; };
+    return {
+      email: [
+        { id: "e1", from: "Bambu Lab", subject: "Your order has shipped", snippet: "2 × PLA Basic, 1 × hardened steel nozzle", date: iso(minsAgo(24)), url: "#demo" },
+        { id: "e2", from: "Jordan Park", subject: "Parts list for rev C", snippet: "Here's the BOM with the new connectors", date: iso(minsAgo(72)), url: "#demo" },
+      ],
+      slack: [
+        msg("Sam Rivera", "DM", "can you print two more camera mounts before Friday?", 6),
+        msg("Alex Kim", "#hardware", "@Daniel sync board rev B just came in, it's on your bench", 41),
+        msg("Priya Shah", "Sam, Alex", "lunch at 12:30?", 96),
+      ],
+      checked: minsAgo(1), cleared: 0, dismissed: [], extra: false,
+    };
+  }
+  let inboxChecking = false;
+  function inboxSnapshot() {
+    const ib = state.inbox, gone = new Set(ib.dismissed);
+    const slack = ib.slack.filter((m) => !gone.has(m.id) && Number(m.ts) >= ib.cleared).sort((a, b) => b.ts - a.ts);
+    return { email: ib.email, email_more: false, slack, checked: ib.checked, error: null, checking: inboxChecking, every: 180 };
+  }
+  function inboxRefresh() {
+    if (!inboxChecking) {
+      inboxChecking = true;
+      setTimeout(() => {
+        const ib = state.inbox;
+        if (!ib.extra) {     // the first check brings in one new message
+          const ts = nowS().toFixed(6);
+          ib.slack.push({ id: ts, from: "Jordan Park", where: "DM", text: "the scope probe is back on the shelf, thanks!", ts, url: "#demo" });
+          ib.extra = true;
+        }
+        ib.checked = nowS();
+        inboxChecking = false;
+        save();
+      }, 1500);
+    }
+    return inboxSnapshot();
+  }
+
+  function seedCalendar() {
+    const t = nowS(), r5 = (ts) => Math.round(ts / 300) * 300;
+    const at = (days, h, m) => { const d = new Date(); d.setDate(d.getDate() + days); d.setHours(h, m, 0, 0); return d.getTime() / 1000; };
+    const ev = (title, start, mins, more = {}) => ({ id: "demo/" + uid(), cal: "primary", calendar: "", title, all_day: false,
+      start_ts: start, end_ts: start + mins * 60, location: "", join: "", url: "#demo", response: "accepted", organizer: "",
+      people: 0, type: "DEFAULT", ...more });
+    const day = (n) => { const d = new Date(); d.setHours(0, 0, 0, 0); d.setDate(d.getDate() + n); return d.getTime() / 1000; };
+    return { checked: minsAgo(3), events: [
+      ev("Standup", r5(t - 3.2 * 3600), 15, { join: "#demo", people: 6, organizer: "Jordan Park" }),
+      ev("Bench review with the hardware team", r5(t + 15 * 60), 45, { location: "Lab, bench 2", people: 4, organizer: "Alex Kim" }),
+      ev("Design sync", r5(t + 2.4 * 3600), 30, { join: "#demo", people: 5, response: "tentative" }),
+      ev("Standup", at(1, 9, 30), 15, { join: "#demo", people: 6, organizer: "Jordan Park" }),
+      ev("Vendor call: connectors", at(1, 14, 0), 30, { join: "#demo", people: 3, organizer: "Priya Shah" }),
+      ev("Lunch and learn", at(2, 12, 0), 60, { location: "Kitchen", people: 12, response: "needsAction" }),
+      { ...ev("Team offsite", day(3), 24 * 60, { people: 14 }), all_day: true },
+    ] };
+  }
+  let calChecking = false;
+  function calSnapshot() {
+    const midnight = new Date(); midnight.setHours(0, 0, 0, 0);
+    const events = state.cal.events.filter((e) => e.end_ts > midnight / 1000).sort((a, b) => (b.all_day - a.all_day) || a.start_ts - b.start_ts);
+    return { events, days: 7, checked: state.cal.checked, error: null, checking: calChecking, every: 900 };
+  }
+
+  // Restart: the hub "goes down" for a moment and comes back as a new one, so the page reloads as it would
+  const BOOT = String(Date.now());
+  let downUntil = 0, restarted = false;
 
   /* ---------------- the cards: hours, printers, links */
   function office() {
@@ -351,6 +458,7 @@
       return this.mode === "default" || (this.mode === "acceptEdits" && kind !== "edit");
     }
     async say(run, text) {
+      if (VIDEO) text = text.replace(/\n\n_This is the demo[^_]*_/g, "");
       this.live = "";
       this.emit({ t: "live_start" }, false);
       for (let i = 0; i < text.length;) {
@@ -468,17 +576,15 @@
 
   async function calendarReply(c, run) {
     const at = (h, m) => { const d = new Date(); d.setHours(h, m, 0, 0); return d; };
-    const events = [
-      { summary: "Standup", start: at(10, 0), mins: 15 },
-      { summary: "Bench review with the hardware team", start: at(13, 30), mins: 45 },
-      { summary: "1:1", start: at(16, 0), mins: 30 },
-    ];
+    const tomorrow = at(24, 0) / 1000;
+    const events = state.cal.events.filter((e) => !e.all_day && e.start_ts >= at(0, 0) / 1000 && e.start_ts < tomorrow)
+      .map((e) => ({ summary: e.title, start: new Date(e.start_ts * 1000), mins: Math.round((e.end_ts - e.start_ts) / 60) }));
     const start = at(0, 0), end = at(23, 59);
     await c.tool(run, "mcp__claude_ai_Google_Calendar__list_events", { calendarId: "primary", timeMin: start.toISOString(), timeMax: end.toISOString() },
       JSON.stringify(events.map((e) => ({ summary: e.summary, start: e.start.toISOString(), end: new Date(e.start.getTime() + e.mins * 60000).toISOString() })), null, 2),
       900, "Today");
     const next = events.find((e) => e.start > new Date());
-    return c.say(run, "Three things today:\n\n" + events.map((e) => `- **${hm(e.start)}** ${e.summary} (${e.mins} min)`).join("\n") +
+    return c.say(run, `${["Nothing", "One thing", "Two things", "Three things", "Four things"][events.length] || `${events.length} things`} today:\n\n` + events.map((e) => `- **${hm(e.start)}** ${e.summary} (${e.mins} min)`).join("\n") +
       (next ? `\n\nNext up is **${next.summary}** at ${hm(next.start)}.` : "\n\nThat's all of them done for today.") +
       "\n\n_This is the demo: these meetings are made up._");
   }
@@ -531,7 +637,46 @@
   /* ---------------- the hub's HTTP API, answered here */
   function route(method, path, body) {
     let m;
-    if (path === "/api/health") return { app: "horus-hub", demo: true };
+    if (path === "/api/health") {
+      if (Date.now() < downUntil) return [503, { error: "restarting" }];
+      return { app: "horus-hub", demo: true, boot: restarted ? BOOT + "-new" : BOOT };
+    }
+    if (path === "/api/restart" && method === "POST") { restarted = true; downUntil = Date.now() + 2200; return { ok: true, boot: BOOT }; }
+    if (path === "/api/todos" && method === "GET") return { todos: state.todos };
+    if (path === "/api/todos" && method === "POST") {
+      const item = todoAdd(body.text, body.target);
+      return item || [400, { error: "A to-do needs some text." }];
+    }
+    if (path === "/api/todos/clear-done" && method === "POST") {
+      const before = state.todos.length;
+      state.todos = state.todos.filter((t) => !t.done);
+      save();
+      return { cleared: before - state.todos.length };
+    }
+    if ((m = /^\/api\/todos\/([^/]+)$/.exec(path))) {
+      const id = decodeURIComponent(m[1]);
+      if (method === "DELETE") {
+        const before = state.todos.length;
+        state.todos = state.todos.filter((t) => t.id !== id);
+        save();
+        return state.todos.length < before ? { ok: true } : [404, { ok: false }];
+      }
+      const item = todoUpdate(id, body);
+      return item || [404, { error: "No such to-do." }];
+    }
+    if (path === "/api/inbox") return inboxSnapshot();
+    if (path === "/api/inbox/refresh" && method === "POST") return inboxRefresh();
+    if (path === "/api/inbox/seen" && method === "POST") {
+      if (body.all) Object.assign(state.inbox, { cleared: nowS(), dismissed: [] });
+      else if (body.id) state.inbox.dismissed.push(String(body.id));
+      save();
+      return inboxSnapshot();
+    }
+    if (path === "/api/calendar") return calSnapshot();
+    if (path === "/api/calendar/refresh" && method === "POST") {
+      if (!calChecking) { calChecking = true; setTimeout(() => { calChecking = false; state.cal.checked = nowS(); save(); }, 1200); }
+      return calSnapshot();
+    }
     if (path === "/api/chats" && method === "GET") {
       const list = [...chats.values()].sort((a, b) => b.updated - a.updated).map((c) => c.meta());
       return { chats: list, modes: MODES };
@@ -655,13 +800,15 @@
     .demo-toast.gone { opacity: 0; }`;
   document.head.append(css);
 
-  const chip = document.createElement("span");
-  chip.className = "demo-chip";
-  chip.textContent = "Demo";
-  chip.title = "A demo of Horus Hub: nothing here is connected to Claude Code, the printers or the bench.";
-  document.querySelector(".tools")?.prepend(chip);
-  const foot = document.querySelector(".side-foot span");
-  if (foot) foot.textContent = "Demo: nothing here is connected. Your chats stay in this browser.";
+  if (!VIDEO) {
+    const chip = document.createElement("span");
+    chip.className = "demo-chip";
+    chip.textContent = "Demo";
+    chip.title = "A demo of Horus Hub: nothing here is connected to Claude Code, the printers or the bench.";
+    document.querySelector(".tools")?.prepend(chip);
+    const foot = document.querySelector(".side-foot span");
+    if (foot) foot.textContent = "Demo: nothing here is connected. Your chats stay in this browser.";
+  }
 
   let toastTimer = null;
   function toast(text) {
@@ -672,11 +819,21 @@
     clearTimeout(toastTimer);
     toastTimer = setTimeout(() => t.classList.add("gone"), 2600);
   }
+  function inboxKind(a) {   // the group heading above an inbox item says whether it's mail or Slack
+    for (let e = a.previousElementSibling; e; e = e.previousElementSibling) {
+      if (e.classList.contains("ib-group")) return /^email/i.test(e.textContent.trim()) ? "the email in Gmail" : "the message in the Slack app";
+    }
+    return "it";
+  }
   document.addEventListener("click", (e) => {
-    const a = e.target.closest && e.target.closest('a[href="#demo"], a[href$="#demo"]');
+    const a = e.target.closest && e.target.closest('a[href="#demo"], a[href$="#demo"], a[href^="https://calendar.google.com"]');
     if (!a) return;
     e.preventDefault();
-    const name = a.closest(".printer") ? `the ${a.closest(".printer").dataset.name} camera page` : a.textContent.trim();
+    const name = a.closest(".printer") ? `the ${a.closest(".printer").dataset.name} camera page`
+      : a.classList.contains("cal-join") ? "the video call"
+      : a.closest(".cal-ev") || a.href.includes("calendar.google.com") ? "Google Calendar"
+      : a.classList.contains("ib-item") ? inboxKind(a)
+      : a.textContent.trim();
     toast(`Demo: in the real hub this opens ${name}.`);
   }, true);
 

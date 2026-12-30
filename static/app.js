@@ -25,6 +25,9 @@ const S = {
   clockTouched: false, linksDone: false,
   anyBusy: false,           // some chat is working (from the chat list)
   turn: null, turnHead: null,   // the activity column's group for the current message, and that message
+  todos: [], todoSeq: {},       // the to-do list, and the latest change sent for each item
+  inbox: null, inboxKnown: null, inboxTimer: null,   // the sidebar's mail and Slack, and the ones already shown
+  cal: null, calTimer: null,    // the calendar page's events
 };
 
 async function api(path, opts = {}) {
@@ -63,6 +66,8 @@ async function loadChats() {
 
 window.addEventListener("hashchange", () => {
   const id = location.hash.slice(1);
+  if (PAGES[id]) { showPage(id); return; }
+  showPage(null);
   if (id && id !== S.chatId) openChat(id);
 });
 
@@ -468,6 +473,7 @@ function grow() {
 }
 
 async function sendText(text) {
+  leavePage();
   askToNotify();
   if (!S.chatId) await newChat();
   const msg = { op: "send", text };
@@ -483,14 +489,25 @@ function submit() {
   sendText(text);
 }
 
-/* ---------------- notifications, when the tab is in the background */
+/* ---------------- notifications, when you're in another tab or app: a reply is done, or Horus needs you.
+   (A chat with no page open on it is announced by the hub itself, as a Mac notification.) */
 function askToNotify() {
-  if ("Notification" in window && Notification.permission === "default") Notification.requestPermission();
+  if ("Notification" in window && Notification.permission === "default") Notification.requestPermission().then(notifyState);
+}
+function notifyState() {   // the composer's "Turn on notifications" link, while they're off
+  const b = $("#notify-on"), p = "Notification" in window ? Notification.permission : "granted";
+  b.hidden = p === "granted";
+  b.classList.toggle("off", p === "denied");
+  b.textContent = p === "denied" ? "Notifications are blocked" : "Turn on notifications";
+  b.title = p === "denied"
+    ? "Chrome is blocking notifications from the hub. Click the icon at the left end of the address bar and allow Notifications."
+    : "So Horus can tell you when a reply is done, or when it needs you, while you're in another tab or app";
 }
 function ping(title, body) {
-  if (!document.hidden || !("Notification" in window) || Notification.permission !== "granted") return;
-  const n = new Notification(title, { body });
-  n.onclick = () => { window.focus(); n.close(); };
+  if (document.hasFocus() || !("Notification" in window) || Notification.permission !== "granted") return;
+  const id = S.chatId;
+  const n = new Notification(title, { body, tag: "horus-" + id, renotify: true });
+  n.onclick = () => { window.focus(); if (id && location.hash.slice(1) !== id) location.hash = id; n.close(); };
 }
 
 /* ---------------- cards */
@@ -551,6 +568,8 @@ function tick() {
   setText("#tb-dur", spent);
   setText("#office-dur", !spent ? "" : o.state === "in" ? `Clocked in for ${spent}` : `${spent} today`);
   $("#tb-today").title = spent ? `${$("#tb-office").textContent}, ${spent}` : "Clock in and out";
+  calBadge();
+  if (now.getSeconds() === 0 && pageName() === "calendar") renderCalendar();
   document.querySelectorAll("#acts .st.run").forEach((st) => {
     const row = st.closest(".tool");
     if (row.dataset.start) row.querySelector(".dur").textContent = seconds(Math.max(0, now / 1000 - Number(row.dataset.start)));
@@ -630,6 +649,7 @@ async function refreshOverview() {
     if (first) refreshFrames();
     if (!S.linksDone) renderLinks(d.links);
   } catch { /* next tick */ }
+  loadTodos();
 }
 
 let labelTimer = null;
@@ -697,6 +717,330 @@ async function syncTest() {
   }
 }
 
+/* ---------------- pages that take the place of the chat: #todo and #calendar, each with its top-bar button */
+const PAGES = {
+  todo: { cls: "on-todo", btn: "#tb-todo", open: () => { loadTodos(); $("#todo-text").focus(); } },
+  calendar: { cls: "on-cal", btn: "#tb-cal", open: () => loadCalendar("/api/calendar?page=1") },
+};
+
+function pageName() { const h = location.hash.slice(1); return PAGES[h] ? h : null; }
+
+function showPage(name) {   // null: back to the chat
+  for (const [k, p] of Object.entries(PAGES)) {
+    $("#app").classList.toggle(p.cls, k === name);
+    $(p.btn).classList.toggle("on", k === name);
+  }
+  if (name) PAGES[name].open();
+}
+
+function leavePage() {   // back to the chat without a hash change, e.g. to send a message
+  if (pageName()) history.replaceState(null, "", S.chatId ? "#" + S.chatId : location.pathname);
+  showPage(null);
+}
+
+function togglePage(name) { location.hash = pageName() === name ? S.chatId || "" : name; }
+
+/* ---------------- the to-do page (#todo): add things, tick them off, count the ones that need doing several times */
+
+async function loadTodos() {
+  try {
+    S.todos = (await api("/api/todos")).todos;
+  } catch {
+    $("#todo-empty").innerHTML = "The to-do list needs the hub to restart once. Paste this into Terminal: " +
+      "<code>launchctl kickstart -k gui/$(id -u)/local.horus-hub</code>";
+    return;
+  }
+  renderTodos();
+}
+
+function renderTodos() {
+  const open = S.todos.filter((t) => !t.done);
+  const done = S.todos.filter((t) => t.done).sort((a, b) => (b.done_at || 0) - (a.done_at || 0));
+  $("#todo-open").replaceChildren(...open.map(todoRow));
+  $("#todo-done").replaceChildren(...done.map(todoRow));
+  $("#todo-done-wrap").hidden = !done.length;
+  $("#todo-done-count").textContent = done.length ? `(${done.length})` : "";
+  $("#todo-clear").hidden = !done.length;
+  $("#todo-empty").textContent = open.length ? "" : done.length ? "All done." : "Nothing on the list yet. Add something above.";
+  $("#todo-summary").textContent = `${open.length} to do` + (done.length ? ` · ${done.length} done` : "");
+  const badge = $("#tb-todo-count");
+  badge.hidden = !open.length;
+  badge.textContent = open.length;
+}
+
+function todoRow(t) {
+  const li = el("li", "todo-item" + (t.done ? " is-done" : ""));
+  const check = button("", "check", () => changeTodo(t, { done: !t.done }), t.done ? "Mark as not done" : "Mark as done");
+  check.setAttribute("aria-label", check.title);
+  li.append(check, el("span", "text", esc(t.text)));
+  if (t.target) {
+    const c = el("span", "counter");
+    const less = button("−", "", () => changeTodo(t, { count: t.count - 1 }), "One less");
+    const more = button("+", "", () => changeTodo(t, { count: t.count + 1 }), "One more");
+    less.disabled = t.count <= 0;
+    more.disabled = t.count >= t.target;
+    c.append(less, el("span", "n", `${t.count}<small> / ${t.target}</small>`), more);
+    const bar = el("span", "bar");
+    bar.style.width = `${(100 * t.count) / t.target}%`;
+    li.append(c, bar);
+  }
+  li.append(button("×", "del", () => deleteTodo(t), "Delete"));
+  return li;
+}
+
+function putTodo(item) {
+  const i = S.todos.findIndex((t) => t.id === item.id);
+  if (i >= 0) S.todos[i] = item; else S.todos.push(item);
+}
+
+async function changeTodo(t, changes) {   // shown at once; the server's answer replaces it unless a newer change is on its way
+  const next = { ...t, ...changes };
+  if ("count" in changes) {
+    next.count = Math.max(0, Math.min(t.target, changes.count));
+    next.done = next.count >= t.target;
+  }
+  if (next.done && !t.done) next.done_at = Date.now() / 1000;
+  putTodo(next);
+  renderTodos();
+  const seq = (S.todoSeq[t.id] = (S.todoSeq[t.id] || 0) + 1);
+  try {
+    const item = await api(`/api/todos/${t.id}`, { method: "PATCH", body: JSON.stringify(changes) });
+    if (S.todoSeq[t.id] === seq) { putTodo(item); renderTodos(); }
+  } catch { loadTodos(); }
+}
+
+async function deleteTodo(t) {
+  S.todos = S.todos.filter((x) => x.id !== t.id);
+  renderTodos();
+  await api(`/api/todos/${t.id}`, { method: "DELETE" }).catch(() => loadTodos());
+}
+
+async function addTodo(e) {
+  e.preventDefault();
+  const text = $("#todo-text").value.trim();
+  if (!text) return;
+  const target = parseInt($("#todo-target").value, 10) || null;
+  try {
+    putTodo(await post("/api/todos", { text, target }));
+  } catch { loadTodos(); return; }
+  $("#todo-text").value = "";
+  $("#todo-target").value = "";
+  renderTodos();
+  $("#todo-text").focus();
+}
+
+/* ---------------- the inbox under the chats: the server checks Gmail and Slack through Claude while this page
+   is open; the page asks for the latest every 30 s while it's visible, every 4 s while a check runs */
+async function loadInbox(path = "/api/inbox", opts) {
+  clearTimeout(S.inboxTimer);
+  try {
+    S.inbox = await api(path, opts);
+  } catch {
+    $("#inbox-list").replaceChildren(el("div", "ib-note", "The inbox needs the hub to restart once."));
+    S.inboxTimer = setTimeout(() => { if (!document.hidden) loadInbox(); }, 60000);
+    return;
+  }
+  renderInbox();
+  S.inboxTimer = setTimeout(() => { if (!document.hidden) loadInbox(); }, S.inbox.checking ? 4000 : 30000);
+}
+
+function ago(ts) {
+  const s = Date.now() / 1000 - ts;
+  return s < 60 ? "just now" : s < 3600 ? `${Math.floor(s / 60)} min ago` : when(ts);
+}
+
+function inboxTime(d) {
+  return !d || isNaN(d) ? "" : when(d.getTime() / 1000);
+}
+
+function inboxItem(from, where, time, text, url, isNew) {
+  const a = el("a", "ib-item" + (isNew ? " new" : ""));
+  a.href = url || "#";
+  a.target = "_blank";
+  a.rel = "noopener";
+  a.title = text;
+  a.innerHTML = `<span class="ib-from">${esc(from)}${where ? ` <span class="ib-where">${esc(where)}</span>` : ""}</span>` +
+    `<span class="ib-time">${esc(time)}</span><span class="ib-text">${esc(text)}</span>`;
+  return a;
+}
+
+function inboxGroup(name, count, action) {
+  const g = el("div", "ib-group", `${esc(name)} <span class="n">${esc(String(count))}</span>`);
+  if (action) g.append(button(action[0], "", action[1]));
+  return g;
+}
+
+function renderInbox() {
+  const d = S.inbox, known = S.inboxKnown;
+  $("#inbox").classList.toggle("checking", d.checking);
+  $("#inbox-when").textContent = d.checking ? "checking…" : d.checked ? `checked ${ago(d.checked)}` : "";
+  const isNew = (id) => known !== null && !known.has(id);
+  const out = [];
+  if (d.error) out.push(el("div", "ib-note", esc(d.error)));
+  out.push(inboxGroup("Email", d.email.length + (d.email_more ? "+" : ""), null));
+  if (!d.email.length) out.push(el("div", "ib-empty", d.checked ? "No unread email." : "Not checked yet."));
+  for (const m of d.email) {
+    out.push(inboxItem(m.from, "", inboxTime(new Date(m.date)), m.subject || m.snippet || "", m.url, isNew("e" + m.id)));
+  }
+  if (d.email_more) {
+    const more = el("a", "ib-more", "More in Gmail");
+    more.href = "https://mail.google.com/mail/u/0/#inbox"; more.target = "_blank"; more.rel = "noopener";
+    out.push(more);
+  }
+  out.push(inboxGroup("Slack", d.slack.length, d.slack.length ? ["Clear", clearSlack] : null));
+  if (!d.slack.length) out.push(el("div", "ib-empty", d.checked ? "No new DMs or mentions." : "Not checked yet."));
+  for (const m of d.slack) {
+    const a = inboxItem(m.from, m.where && m.where !== "DM" ? m.where : "", inboxTime(new Date(Number(m.ts || m.id) * 1000)),
+      m.text, m.url, isNew("s" + m.id));
+    if (m.app) { a.href = m.app; a.removeAttribute("target"); }   // straight to the Slack app, no new tab
+    a.addEventListener("click", () => seenSlack(m.id));
+    out.push(a);
+  }
+  $("#inbox-list").replaceChildren(...out);
+  S.inboxKnown = new Set([...d.email.map((m) => "e" + m.id), ...d.slack.map((m) => "s" + m.id), ...(known || [])]);
+}
+
+function seenSlack(id) {   // opening a Slack message takes it off the list
+  S.inbox.slack = S.inbox.slack.filter((m) => m.id !== id);
+  renderInbox();
+  post("/api/inbox/seen", { id }).catch(() => {});
+}
+
+async function clearSlack() {
+  await loadInbox("/api/inbox/seen", { method: "POST", body: JSON.stringify({ all: true }) });
+}
+
+/* ---------------- the calendar page (#calendar): today and the next six days from Google Calendar, which the server
+   checks through Claude; the page asks for the latest every minute while it's visible (the top bar shows the next
+   meeting), every 4 s while a check runs */
+async function loadCalendar(path = "/api/calendar", opts) {
+  clearTimeout(S.calTimer);
+  try {
+    S.cal = await api(path, opts);
+  } catch {
+    S.cal = null;
+    setText("#cal-when", "");
+    $("#cal-days").replaceChildren(el("div", "cal-none", "The calendar needs the hub to restart once."));
+    S.calTimer = setTimeout(() => { if (!document.hidden) loadCalendar(); }, 60000);
+    return;
+  }
+  renderCalendar();
+  calBadge();
+  S.calTimer = setTimeout(() => { if (!document.hidden) loadCalendar(); }, S.cal.checking ? 4000 : 60000);
+}
+
+function midnight(d, plusDays = 0) { const x = new Date(d); x.setHours(0, 0, 0, 0); x.setDate(x.getDate() + plusDays); return x; }
+function clockOf(ts) { return new Date(ts * 1000).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" }); }
+
+function calDays() {   // [{date, start, end, events}] for today and the days after, in your time zone
+  const days = [];
+  for (let i = 0; i < (S.cal.days || 7); i++) {
+    const date = midnight(new Date(), i);
+    days.push({ date, start: date / 1000, end: midnight(date, 1) / 1000, events: [] });
+  }
+  for (const ev of S.cal.events) {
+    for (const day of days) if (ev.start_ts < day.end && ev.end_ts > day.start) day.events.push(ev);
+  }
+  return days;
+}
+
+function dayName(date, i) {
+  return i === 0 ? "Today" : i === 1 ? "Tomorrow" : date.toLocaleDateString([], { weekday: "long" });
+}
+
+const RESPONSE = { tentative: "maybe", needsAction: "not answered yet", declined: "declined" };
+
+function calEvent(ev, now) {
+  const row = el("div", "cal-ev");
+  const live = !ev.all_day && ev.start_ts <= now && now < ev.end_ts, past = !ev.all_day && ev.end_ts <= now;
+  row.classList.toggle("now", live);
+  row.classList.toggle("past", past);
+  row.classList.toggle("allday", ev.all_day);
+  row.classList.toggle("declined", ev.response === "declined");
+  const when = ev.all_day ? "All day" : `${clockOf(ev.start_ts)} – ${clockOf(ev.end_ts)}`;
+  const sub = [ev.calendar, ev.location && !/^https?:/.test(ev.location) ? ev.location : "", ev.organizer && `from ${ev.organizer}`,
+    ev.people > 1 ? `${ev.people} people` : "", RESPONSE[ev.response]].filter(Boolean).join(" · ");
+  row.innerHTML = `<span class="when">${esc(when)}</span><span class="what"><a class="title" target="_blank" rel="noopener"></a>` +
+    `${sub ? `<span class="cal-sub">${esc(sub)}</span>` : ""}</span><span class="cal-right"></span>`;
+  const title = row.querySelector(".title");
+  title.textContent = ev.title;
+  title.href = ev.url || "https://calendar.google.com/";
+  title.title = "Open in Google Calendar";
+  const right = row.querySelector(".cal-right");
+  if (live) right.append(el("span", "cal-tag", "now"));
+  else if (!ev.all_day && !past && ev.start_ts - now < 3600) right.append(el("span", "cal-tag", `in ${Math.max(1, Math.ceil((ev.start_ts - now) / 60))} min`));
+  if (ev.join && !past) {
+    const j = el("a", "btn small primary cal-join", "Join");
+    j.href = ev.join; j.target = "_blank"; j.rel = "noopener";
+    right.append(j);
+  }
+  return row;
+}
+
+function renderCalendar() {
+  const d = S.cal;
+  if (!d) return;
+  $("#cal-page").classList.toggle("checking", d.checking);
+  setText("#cal-when", d.checking ? "checking…" : d.checked ? `checked ${ago(d.checked)}` : "not checked yet");
+  $("#cal-note").hidden = !d.error;
+  setText("#cal-note", d.error || "");
+  const now = Date.now() / 1000;
+  $("#cal-days").replaceChildren(...calDays().map((day, i) => {
+    const sec = el("section", "cal-day" + (i === 0 ? " today" : ""));
+    sec.append(el("h3", "", `${esc(dayName(day.date, i))} <span class="d">${esc(day.date.toLocaleDateString([], { month: "short", day: "numeric" }))}</span>`));
+    const list = el("div", "cal-list");
+    if (!day.events.length) list.append(el("div", "cal-none", d.checked ? "Nothing scheduled." : "Not checked yet."));
+    for (const ev of day.events) list.append(calEvent(ev, now));
+    sec.append(list);
+    return sec;
+  }));
+}
+
+function nextMeeting(now) {   // today's next (or current) timed event you haven't declined
+  if (!S.cal) return null;
+  const end = midnight(new Date(), 1) / 1000;
+  return S.cal.events.filter((e) => !e.all_day && e.response !== "declined" && e.end_ts > now && e.start_ts < end)
+    .sort((a, b) => a.start_ts - b.start_ts)[0] || null;
+}
+
+function calBadge() {   // the Calendar button: "now", "in 12 min", or the time of today's next meeting
+  const now = Date.now() / 1000, ev = nextMeeting(now);
+  const text = !ev ? "" : ev.start_ts <= now ? "now" : ev.start_ts - now < 3600 ? `in ${Math.max(1, Math.ceil((ev.start_ts - now) / 60))} min` : clockOf(ev.start_ts);
+  $("#tb-cal-next").hidden = !text;
+  setText("#tb-cal-next", text);
+  const title = ev ? `${ev.start_ts <= now ? "Now" : "Next"}: ${ev.title}, ${clockOf(ev.start_ts)}` : "Your calendar";
+  if ($("#tb-cal").title !== title) $("#tb-cal").title = title;
+}
+
+/* ---------------- the Restart button: launchd stops the hub and starts it again, then the page reloads */
+function toast(text) {
+  let t = $("#toast");
+  if (!t) { t = el("div", "toast"); t.id = "toast"; t.setAttribute("role", "status"); document.body.append(t); }
+  t.textContent = text;
+}
+
+async function restartHub() {
+  let busy = 0;
+  try { busy = (await api("/api/chats")).chats.filter((c) => c.busy).length; } catch { /* asked anyway below */ }
+  const warn = busy ? `\n\nHorus is working in ${busy === 1 ? "a chat" : `${busy} chats`}; restarting stops ${busy === 1 ? "it" : "them"}.` : "";
+  if (!confirm(`Restart the hub?${warn}\n\nChats are saved and carry on where they left off.`)) return;
+  const r = await fetch("/api/restart", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" }).catch(() => null);
+  const d = r ? await r.json().catch(() => ({})) : {};
+  if (!r || !r.ok) { alert(d.error || "The hub couldn't restart itself. Its log is ~/.horus-hub/hub.log."); return; }
+  const before = d.boot;
+  toast("Restarting the hub…");
+  const started = Date.now();
+  const wait = async () => {
+    try {
+      const h = await api("/api/health");
+      if (h.boot && h.boot !== before) { location.reload(); return; }
+    } catch { /* still down */ }
+    if (Date.now() - started > 60000) { toast("The hub hasn't come back after a minute. Its log is ~/.horus-hub/hub.log."); return; }
+    setTimeout(wait, 1000);
+  };
+  setTimeout(wait, 1500);
+}
+
 /* ---------------- the top bar's dropdowns */
 function dropButton(pop) { return document.querySelector(`[popovertarget="${pop.id}"]`); }
 
@@ -723,7 +1067,7 @@ function initDrops() {
 
 /* ---------------- start */
 function init() {
-  $("#new-chat").onclick = () => newChat();
+  $("#new-chat").onclick = () => { leavePage(); newChat(); };
   $("#composer").addEventListener("submit", (e) => { e.preventDefault(); submit(); });
   $("#input").addEventListener("keydown", (e) => {
     if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); submit(); }
@@ -750,16 +1094,29 @@ function init() {
   $("#label-print").onclick = labelPrint;
   $("#sync-run").onclick = syncTest;
   initDrops();
+  $("#tb-todo").onclick = () => togglePage("todo");
+  $("#tb-cal").onclick = () => togglePage("calendar");
+  $("#cal-refresh").onclick = () => loadCalendar("/api/calendar/refresh", { method: "POST", body: "{}" });
+  $("#tb-restart").onclick = restartHub;
+  $("#notify-on").onclick = () => { if (Notification.permission === "denied") alert($("#notify-on").title); else askToNotify(); };
+  notifyState();
+  loadCalendar();
+  $("#todo-add").addEventListener("submit", addTodo);
+  $("#inbox-refresh").onclick = () => loadInbox("/api/inbox/refresh", { method: "POST", body: "{}" });
+  loadInbox();
+  $("#todo-clear").onclick = async () => { await post("/api/todos/clear-done").catch(() => {}); loadTodos(); };
   clockLoop();
 
   loadChats();
   const id = location.hash.slice(1);
-  if (id) openChat(id); else showEmpty();
+  if (PAGES[id]) { showEmpty(); showPage(id); } else if (id) openChat(id); else showEmpty();
   refreshOverview();
   setInterval(refreshOverview, 20000);
   setInterval(() => { if (!document.hidden && printersOpen()) refreshFrames(); }, 30000);
   setInterval(loadChats, 15000);
-  document.addEventListener("visibilitychange", () => { if (!document.hidden) { refreshOverview(); if (printersOpen()) refreshFrames(); } });
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden) { refreshOverview(); if (printersOpen()) refreshFrames(); loadInbox(); loadCalendar(); notifyState(); }
+  });
 }
 
 init();
